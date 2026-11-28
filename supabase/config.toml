@@ -1,0 +1,2 @@
+[functions.remodel]
+verify_jwt = false

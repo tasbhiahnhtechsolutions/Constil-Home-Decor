@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { insforgeConfigured } from "./api";
+import { supabaseConfigured } from "./api";
 import Landing from "./Landing";
 import PhotoFlow from "./PhotoFlow";
 import ManualForm from "./ManualForm";
@@ -33,8 +33,8 @@ export default function App() {
     setMode(null);
   }
 
-  const notice = !insforgeConfigured && (
-    <p className="notice">InsForge is not connected yet. Add VITE_INSFORGE_URL and VITE_INSFORGE_ANON_KEY to the project .env.</p>
+  const notice = !supabaseConfigured && (
+    <p className="notice">Supabase is not connected yet. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to the project .env for the live site.</p>
   );
 
   if (!mode) return <Landing onChoose={choose} notice={notice} />;

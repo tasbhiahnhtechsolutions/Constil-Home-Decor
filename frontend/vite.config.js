@@ -7,6 +7,14 @@ import { normalizePlanPiece } from "./src/planPieces.js";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const IMAGE_MODELS = ["gpt-image-2.6-sunburst", "gpt-image-2.6-flare"];
 const LAYOUT_MODELS = ["gpt-4.1", "gpt-4.1-mini"];
+const VISION_PROMPT = `Inspect these remodel photos of one room. Return a single JSON object and nothing else.
+Schema:
+{"room_type":"bathroom or kitchen or unknown","fixtures":["short names of visible fixtures"],"visible":{"tub":false,"shower":false,"vanity":false,"tile":false,"cabinets":false,"countertop":false,"appliances":false},"condition":"one sentence","length_ft":null,"width_ft":null,"height_ft":null,"length_low_ft":null,"length_high_ft":null,"width_low_ft":null,"width_high_ft":null,"height_low_ft":null,"height_high_ft":null,"confidence":"low or medium or high","notes":"the size cue, or why the size is unknown"}
+Rules:
+- length and width are the floor footprint in feet. height is the ceiling.
+- Use null for any dimension you cannot support from the photo. Never invent a precise measurement.
+- confidence is high only when a clear reference and most of the floor are visible.
+- fixtures must be visible. A bathtub is not a shower. Cabinets are not a countertop. Tile means tile you can see.`;
 const LAYOUT_PROMPT = `You are drawing an architect's floor plan of this one room, the way a property map shows a room from above. Match the photo. Do not invent a different room.
 
 Return JSON only:
@@ -264,6 +272,57 @@ function openaiImagePlugin(apiKey) {
           res.statusCode = 500;
           res.setHeader("Content-Type", "application/json");
           res.end(JSON.stringify({ error: error.message || "OpenAI image request failed." }));
+        }
+      });
+      server.middlewares.use("/api/openai-analyze", async (req, res) => {
+        if (req.method !== "POST") {
+          res.statusCode = 405;
+          res.end(JSON.stringify({ error: "POST only" }));
+          return;
+        }
+        try {
+          if (!apiKey) throw new Error("Add OPENAI_API_KEY to the project .env, then restart the dev server.");
+          const body = await readJson(req);
+          const images = Array.isArray(body.images) ? body.images.slice(0, 3) : [];
+          if (!images.length) throw new Error("Upload a photo first.");
+          let lastError = "The vision model did not return usable JSON.";
+          for (const model of LAYOUT_MODELS) {
+            try {
+              const response = await fetch("https://api.openai.com/v1/chat/completions", {
+                method: "POST",
+                headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  model,
+                  response_format: { type: "json_object" },
+                  messages: [{
+                    role: "user",
+                    content: [
+                      { type: "text", text: VISION_PROMPT },
+                      ...images.map((url) => ({ type: "image_url", image_url: { url } })),
+                    ],
+                  }],
+                }),
+              });
+              const data = await response.json().catch(() => ({}));
+              if (!response.ok) throw new Error(data?.error?.message || `OpenAI vision request failed (${response.status}).`);
+              const text = data.choices?.[0]?.message?.content || "";
+              const start = text.indexOf("{");
+              const end = text.lastIndexOf("}");
+              if (start < 0 || end < start) throw new Error("The vision model did not return JSON.");
+              res.setHeader("Content-Type", "application/json");
+              res.end(JSON.stringify({ vision: JSON.parse(text.slice(start, end + 1)) }));
+              return;
+            } catch (error) {
+              lastError = error.message;
+            }
+          }
+          res.statusCode = 502;
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify({ error: lastError }));
+        } catch (error) {
+          res.statusCode = 500;
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify({ error: error.message || "OpenAI vision request failed." }));
         }
       });
       server.middlewares.use("/api/openai-questions", async (req, res) => {

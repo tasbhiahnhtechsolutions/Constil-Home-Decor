@@ -143,13 +143,85 @@ async function generate(key: string, prompt: string, images: string[]) {
   throw new Error(lastError);
 }
 
+const IMAGE_MODELS = ["gpt-image-2.6-sunburst", "gpt-image-2.6-flare"];
+
+async function openAiDraw(apiKey: string, model: string, prompt: string, images: string[]) {
+  const editing = images.length > 0;
+  const payload: Record<string, unknown> = {
+    model,
+    prompt,
+    size: "1536x1024",
+    quality: "medium",
+    output_format: "jpeg",
+  };
+  if (editing) payload.images = images.slice(0, 3).map((imageUrl) => ({ image_url: imageUrl }));
+  const response = await fetch(editing
+    ? "https://api.openai.com/v1/images/edits"
+    : "https://api.openai.com/v1/images/generations", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const error = new Error(data?.error?.message || `OpenAI image request failed (${response.status}).`);
+    (error as { status?: number }).status = response.status;
+    throw error;
+  }
+  const item = data.data?.[0];
+  if (item?.b64_json) return `data:image/jpeg;base64,${item.b64_json}`;
+  if (item?.url) return item.url;
+  throw new Error("OpenAI returned no image.");
+}
+
+async function openAiImages(apiKey: string, body: { prompt?: string; prompts?: string[]; images?: string[] }) {
+  const prompts = (Array.isArray(body.prompts) ? body.prompts : [body.prompt])
+    .map((item) => String(item || ""))
+    .filter(Boolean)
+    .slice(0, 3);
+  if (!prompts.length) throw new Error("A prompt is required.");
+  const images = await Promise.all(prompts.map(async (prompt, index) => {
+    if (index) await new Promise((resolve) => setTimeout(resolve, index * 600));
+    let lastError = "OpenAI could not generate that image.";
+    for (const model of IMAGE_MODELS) {
+      try {
+        return await openAiDraw(apiKey, model, prompt, body.images || []);
+      } catch (error) {
+        lastError = error instanceof Error ? error.message : String(error);
+        const status = (error as { status?: number }).status;
+        if (status && status !== 400 && status !== 404) break;
+      }
+    }
+    return { error: lastError };
+  }));
+  const urls = images.map((item) => (typeof item === "string" ? item : ""));
+  if (!urls.some(Boolean)) {
+    return { error: images.find((item) => typeof item === "object" && item?.error)?.error || "OpenAI could not generate that image.", status: 502 };
+  }
+  return {
+    image: urls.find(Boolean),
+    images: urls,
+    error: images.find((item) => typeof item === "object" && item?.error)?.error || "",
+  };
+}
+
 export default async function handler(req: Request): Promise<Response> {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
   if (req.method !== "POST") return json({ error: "POST only" }, 405);
-  const key = Deno.env.get("OPENROUTER_API_KEY");
-  if (!key) return json({ error: "OPENROUTER_API_KEY is not set as an InsForge secret." }, 500);
   try {
     const body = await req.json();
+    if (body.action === "image") {
+      const openaiKey = Deno.env.get("OPENAI_API_KEY");
+      if (!openaiKey) return json({ error: "OPENAI_API_KEY is not set as an InsForge secret." }, 500);
+      const drawn = await openAiImages(openaiKey, body);
+      if (drawn.status) return json({ error: drawn.error }, drawn.status);
+      return json(drawn);
+    }
+    const key = Deno.env.get("OPENROUTER_API_KEY");
+    if (!key) return json({ error: "OPENROUTER_API_KEY is not set as an InsForge secret." }, 500);
     if (body.action === "analyze") return json(await analyze(key, body.images || []));
     if (body.action === "generate") return json(await generate(key, String(body.prompt || ""), body.images || []));
     return json({ error: "Unknown action" }, 400);

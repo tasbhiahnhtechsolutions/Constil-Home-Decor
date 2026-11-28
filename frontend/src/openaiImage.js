@@ -25,6 +25,10 @@ export async function readLayout(image) {
 }
 
 export async function generateImage({ prompt, prompts, images = [] }) {
+  if (!import.meta.env.DEV) {
+    const { callRemodel } = await import("./api");
+    return callRemodel({ action: "image", prompt, prompts, images });
+  }
   const response = await fetch("/api/openai-image", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
