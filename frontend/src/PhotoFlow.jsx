@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { callRemodel } from "./api";
+import { generateImage, readQuestions } from "./openaiImage";
 import {
   BUDGET_OPTIONS,
   CEILING_CHOICES,
@@ -8,8 +9,10 @@ import {
   buildEstimate,
   buildQuestions,
   fileToDataUrl,
+  layoutPlanPrompt,
   normalizeVision,
   parseBudget,
+  photoPlanFixtures,
   remodelPrompt,
   suggestSize,
   summaryText,
@@ -27,6 +30,33 @@ const LABELS = {
   must_keep: "Must stay",
 };
 
+async function designerQuestions(vision, room, photoUrl) {
+  const slots = buildQuestions(vision, room);
+  try {
+    const written = await readQuestions({
+      image: photoUrl,
+      slots: slots.map((item) => ({ id: item.id, choices: item.options })),
+    });
+    return {
+      opening: written.opening || summaryText(vision),
+      questions: slots.map((item) => ({ ...item, prompt: written.prompts?.[item.id] || item.prompt })),
+    };
+  } catch {
+    return { opening: summaryText(vision), questions: slots };
+  }
+}
+
+async function runPool(jobs, size) {
+  const queue = jobs.slice();
+  const workers = Array.from({ length: Math.min(size, queue.length) }, async () => {
+    while (queue.length) {
+      const job = queue.shift();
+      await job();
+    }
+  });
+  await Promise.all(workers);
+}
+
 export default function PhotoFlow({ onPhotoCount }) {
   const [photos, setPhotos] = useState([]);
   const [vision, setVision] = useState(null);
@@ -37,7 +67,9 @@ export default function PhotoFlow({ onPhotoCount }) {
   const [messages, setMessages] = useState([]);
   const [dims, setDims] = useState({ length: 0, width: 0, height: 0 });
   const [estimate, setEstimate] = useState(null);
-  const [imageUrl, setImageUrl] = useState("");
+  const [images, setImages] = useState([]);
+  const [picked, setPicked] = useState(0);
+  const [variationNote, setVariationNote] = useState("");
   const [imageBudget, setImageBudget] = useState(null);
   const [typed, setTyped] = useState("");
   const [choice, setChoice] = useState("");
@@ -46,6 +78,10 @@ export default function PhotoFlow({ onPhotoCount }) {
   const [hot, setHot] = useState(false);
   const [split, setSplit] = useState(58);
   const [fullView, setFullView] = useState("");
+  const [layoutImage, setLayoutImage] = useState("");
+  const [layoutStatus, setLayoutStatus] = useState("");
+  const [sizeReady, setSizeReady] = useState(false);
+  const layoutToken = useRef(0);
 
   async function readFiles(fileList) {
     const files = [...fileList].filter((file) => file.type.startsWith("image/")).slice(0, 3);
@@ -62,15 +98,37 @@ export default function PhotoFlow({ onPhotoCount }) {
     setIndex(0);
     setMessages([]);
     setEstimate(null);
-    setImageUrl("");
+    setImages([]);
+    setPicked(0);
+    setVariationNote("");
     setImageBudget(null);
     setFullView("");
+    setLayoutImage("");
+    setLayoutStatus("");
+    setSizeReady(false);
+    layoutToken.current += 1;
     setError("");
     onPhotoCount?.(nextPhotos.length);
   }
 
   async function onFiles(event) {
     await readFiles(event.target.files);
+    event.target.value = "";
+  }
+
+  async function onCamera(event) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    try {
+      const url = await fileToDataUrl(file);
+      const photo = { name: file.name || `camera-${Date.now()}.jpg`, url };
+      const next = photos.length >= 3 ? [photo] : [...photos, photo];
+      setPhotos(next);
+      reset(next);
+    } catch (err) {
+      setError(err.message || "Could not read that camera photo. Try a JPG or PNG.");
+    }
   }
 
   function startOver() {
@@ -86,13 +144,14 @@ export default function PhotoFlow({ onPhotoCount }) {
       const nextVision = normalizeVision(result.vision || result);
       const known = nextVision.room_type === "kitchen" || nextVision.room_type === "bathroom";
       const nextRoom = nextVision.room_type === "kitchen" ? "kitchen" : "bathroom";
-      const nextQuestions = buildQuestions(nextVision, nextRoom);
+      setBusy("Writing questions from this photo...");
+      const designed = await designerQuestions(nextVision, nextRoom, photos[0].url);
       setVision(nextVision);
       setRoom(nextRoom);
-      setQuestions(nextQuestions);
+      setQuestions(designed.questions);
       setAnswers(known ? { room: nextRoom === "kitchen" ? "Kitchen" : "Bathroom" } : {});
       setIndex(0);
-      setMessages([{ role: "assistant", content: `${summaryText(nextVision)}\n\n${nextQuestions[0].prompt}` }]);
+      setMessages([{ role: "assistant", content: `${designed.opening}\n\n${designed.questions[0].prompt}` }]);
       const suggested = suggestSize(nextRoom, nextVision);
       setDims({
         length: suggested.size.length,
@@ -100,7 +159,12 @@ export default function PhotoFlow({ onPhotoCount }) {
         height: suggested.ceiling.height,
       });
       setEstimate(null);
-      setImageUrl("");
+      setImages([]);
+      setPicked(0);
+      setVariationNote("");
+      setLayoutImage("");
+      setLayoutStatus("");
+      setSizeReady(false);
     } catch (err) {
       setError(err.message);
     } finally {
@@ -108,7 +172,7 @@ export default function PhotoFlow({ onPhotoCount }) {
     }
   }
 
-  function recordAnswer(text) {
+  async function recordAnswer(text) {
     const question = questions[index];
     const answer = text.trim();
     if (!answer) return;
@@ -117,7 +181,10 @@ export default function PhotoFlow({ onPhotoCount }) {
     let nextQuestions = questions;
     if (question.id === "room") {
       nextRoom = answer.toLowerCase().includes("kitchen") ? "kitchen" : "bathroom";
-      nextQuestions = buildQuestions(vision, nextRoom);
+      setBusy("Writing questions from this photo...");
+      const designed = await designerQuestions({ ...vision, room_type: nextRoom }, nextRoom, photos[0].url);
+      nextQuestions = designed.questions;
+      setBusy("");
     }
     const nextIndex = index + 1;
     const nextMessages = [...messages, { role: "user", content: answer }];
@@ -125,7 +192,7 @@ export default function PhotoFlow({ onPhotoCount }) {
       role: "assistant",
       content: nextIndex < nextQuestions.length
         ? nextQuestions[nextIndex].prompt
-        : "Pick the closest room size below. You do not need a tape measure.",
+        : "That's the design. One practical thing before I draw: which size is closest? You don't need a tape measure.",
     });
     setAnswers(nextAnswers);
     setRoom(nextRoom);
@@ -141,17 +208,51 @@ export default function PhotoFlow({ onPhotoCount }) {
     const budget = parseBudget(answers.budget);
     const nextEstimate = buildEstimate(room, dims.length, dims.width, dims.height, answers, budget);
     setEstimate(nextEstimate);
-    setBusy("Renovating your photo...");
+    setBusy("Renovating your photo, 3 at once");
     setError("");
+    setVariationNote("");
+    setImages(["", "", ""]);
+    setPicked(0);
     try {
-      const prompt = remodelPrompt(room, dims.length, dims.width, dims.height, answers, vision, budget);
-      const result = await callRemodel({
-        action: "generate",
-        prompt,
-        images: photos.map((photo) => photo.url),
-      });
-      setImageUrl(result.image);
+      const spoken = Object.entries(answers)
+        .filter(([, value]) => String(value || "").trim())
+        .map(([key, value]) => `${key}: ${value}`)
+        .join(". ");
+      const prompt = `${remodelPrompt(room, dims.length, dims.width, dims.height, answers, vision, budget)} The client said, in their own words: ${spoken}.`;
+      const source = photos.map((photo) => photo.url);
+      const ready = ["", "", ""];
+      let failure = "";
+      const notes = [
+        "Variation 1. Follow the request closely.",
+        "Variation 2. Use a different material and color mix, while keeping the same room, camera angle, and layout.",
+        "Variation 3. Offer a third realistic look with different fixtures and finishes, while keeping the same room, camera angle, and layout.",
+      ];
+      let firstPick = false;
+      await runPool(notes.map((note, item) => async () => {
+        let image = "";
+        for (let attempt = 0; attempt < 2 && !image; attempt += 1) {
+          try {
+            const result = await generateImage({
+              prompt: `${prompt} ${note}`,
+              images: source,
+            });
+            image = result.image || "";
+          } catch (err) {
+            failure = err.message;
+            await new Promise((resolve) => setTimeout(resolve, 1200 * (attempt + 1)));
+          }
+        }
+        ready[item] = image;
+        setImages([...ready]);
+        if (image && !firstPick) {
+          firstPick = true;
+          setPicked(item);
+        }
+      }), 3);
+      if (!ready.some(Boolean)) throw new Error(failure || "Could not generate the three variations. Try again.");
       setImageBudget(budget);
+      const count = ready.filter(Boolean).length;
+      setVariationNote(count < 3 ? `${count} of 3 variations came back. Update to try the rest again.` : "");
     } catch (err) {
       setError(err.message);
     } finally {
@@ -167,7 +268,8 @@ export default function PhotoFlow({ onPhotoCount }) {
     || estimate.width !== Number(dims.width)
     || estimate.height !== Number(dims.height)
   );
-  const budgetChanged = imageUrl && imageBudget != null && imageBudget !== parseBudget(answers.budget);
+  const imageUrl = images[picked] || "";
+  const budgetChanged = images.length > 0 && imageBudget != null && imageBudget !== parseBudget(answers.budget);
 
   useEffect(() => {
     if (!done) return;
@@ -182,35 +284,75 @@ export default function PhotoFlow({ onPhotoCount }) {
     });
   }, [done, room, vision, dims.length, dims.width, dims.height, sizes]);
 
+  function confirmSize() {
+    if (dims.length <= 0 || dims.width <= 0 || !photos[0]) return;
+    const token = layoutToken.current + 1;
+    layoutToken.current = token;
+    setSizeReady(true);
+    setLayoutImage("");
+    setImages([]);
+    setEstimate(null);
+    setLayoutStatus("Drawing the floor plan...");
+    const roomName = room === "kitchen" ? "kitchen" : "bathroom";
+    const prompt = layoutPlanPrompt({
+      roomType: roomName,
+      style: answers.style || "modern",
+      palette: [answers.style, answers.countertop, answers.tile].filter(Boolean).join(", ") || "neutral stone and white",
+      fixtures: photoPlanFixtures(room, answers, vision),
+      length: dims.length,
+      width: dims.width,
+    });
+    generateImage({ prompt })
+      .then((result) => {
+        if (layoutToken.current !== token) return;
+        if (!result.image) throw new Error("Could not draw the floor plan.");
+        setLayoutImage(result.image);
+        setLayoutStatus("");
+      })
+      .catch((err) => {
+        if (layoutToken.current !== token) return;
+        setLayoutStatus(err.message);
+      });
+  }
+
   function raiseBudget(option) {
     const nextAnswers = { ...answers, budget: option };
     const budget = parseBudget(option);
     setAnswers(nextAnswers);
     setEstimate(buildEstimate(room, dims.length, dims.width, dims.height, nextAnswers, budget));
   }
-  const stage = !photos.length ? 0 : !vision ? 1 : !done ? 2 : imageUrl ? 4 : 3;
+  const stage = !photos.length ? 0 : !vision ? 1 : !done ? 2 : images.length ? 4 : 3;
 
   return (
     <section className="panel">
       <h2>Start from a photo</h2>
-      <p className="muted">Drop one to three pictures. The questions stay on this room, and you confirm the size before a price appears.</p>
+      <p className="muted">Upload one to three pictures, or take one with the camera. The questions stay on this room, and you confirm the size before a price appears.</p>
       <div className="steps" aria-hidden="true">
         {[0, 1, 2, 3, 4].map((item) => (
           <div key={item} className={item <= stage ? "step on" : "step"}><span /></div>
         ))}
       </div>
-      <label
-        className={hot ? "dropzone hot" : "dropzone"}
-        onDragOver={(event) => { event.preventDefault(); setHot(true); }}
-        onDragLeave={() => setHot(false)}
-        onDrop={(event) => { event.preventDefault(); setHot(false); readFiles(event.dataTransfer.files); }}
-      >
-        <span>
-          <strong>{hot ? "Drop it here" : "Drop a bathroom or kitchen photo"}</strong>
-          <span className="muted">or click to browse · JPG, PNG</span>
-        </span>
-        <input aria-label="Bathroom or kitchen photos" type="file" accept="image/jpeg,image/png" multiple onChange={onFiles} />
-      </label>
+      <div className="source-row">
+        <label
+          className={hot ? "dropzone hot" : "dropzone"}
+          onDragOver={(event) => { event.preventDefault(); setHot(true); }}
+          onDragLeave={() => setHot(false)}
+          onDrop={(event) => { event.preventDefault(); setHot(false); readFiles(event.dataTransfer.files); }}
+        >
+          <span>
+            <strong>{hot ? "Drop it here" : "Upload a photo"}</strong>
+            <span className="muted">or click to browse · JPG, PNG</span>
+          </span>
+          <input aria-label="Bathroom or kitchen photos" type="file" accept="image/jpeg,image/png" multiple onChange={onFiles} />
+        </label>
+        <label className="camera-btn">
+          <span>
+            <strong>Use camera</strong>
+            <span className="muted">Take a photo of the room</span>
+          </span>
+          <input aria-label="Take a photo with the camera" type="file" accept="image/*" capture="environment" onChange={onCamera} />
+        </label>
+      </div>
       {photos.length > 0 && (
         <div className="photo-row">
           {photos.map((photo) => <img key={photo.name} className="photo-card" src={photo.url} alt="" />)}
@@ -226,17 +368,16 @@ export default function PhotoFlow({ onPhotoCount }) {
       {messages.map((message, messageIndex) => (
         <p key={messageIndex} className={`bubble ${message.role}`}>{message.content}</p>
       ))}
-
       {question && (
         <div className="ask">
-          <p className="muted">Question {index + 1} of {questions.length}</p>
+          <p className="muted">Choose one, or type your own. Your words go into the design.</p>
           <div className="chip-grid">
             {question.options.map((option) => (
               <button type="button" key={option} className="chip" onClick={() => recordAnswer(option)}>{option}</button>
             ))}
           </div>
           <form onSubmit={(event) => { event.preventDefault(); recordAnswer(typed); }}>
-            <input value={typed} placeholder="Or type your own answer" onChange={(event) => setTyped(event.target.value)} />
+            <input value={typed} placeholder="Type your own answer" onChange={(event) => setTyped(event.target.value)} />
             <button className="btn ghost" type="submit">Send</button>
           </form>
         </div>
@@ -248,8 +389,8 @@ export default function PhotoFlow({ onPhotoCount }) {
           <div className="brief">
             {questions.map((item) => answers[item.id] && <span className="pill" key={item.id}>{LABELS[item.id]}: {answers[item.id]}</span>)}
           </div>
-          <h3>Pick a size</h3>
-          <p className="muted">Choose the closest typical size. You do not need the exact length, width, or ceiling height.</p>
+          <h3>The size I'd plan around</h3>
+          <p className="muted">Pick the closest typical size. I'll draw the floor plan after you confirm it, and the pictures come after the plan.</p>
           <div className="size-picks">
             <label className="field">
               Room size
@@ -278,22 +419,59 @@ export default function PhotoFlow({ onPhotoCount }) {
               </select>
             </label>
           </div>
+          {!sizeReady && (
+            <button type="button" className="btn clay" style={{ marginTop: 14 }} onClick={confirmSize}>This size is right</button>
+          )}
+          {sizeReady && layoutStatus && <p className="muted" style={{ marginTop: 16 }}>{layoutStatus}</p>}
+          {sizeReady && layoutImage && (
+            <figure className="room-plan">
+              <img src={layoutImage} alt="2D floor plan" />
+              <button type="button" className="btn ghost" style={{ marginTop: 10 }} onClick={() => setFullView("plan")}>View full plan</button>
+            </figure>
+          )}
+          {sizeReady && fullView === "plan" && layoutImage && (
+            <Lightbox src={layoutImage} alt="2D floor plan" onClose={() => setFullView("")} />
+          )}
+          {sizeReady && !layoutStatus.startsWith("Drawing") && (
           <button type="button" className="btn clay" style={{ marginTop: 14 }} disabled={Boolean(busy)} onClick={generate}>
-            {busy.startsWith("Renovating") ? "Generating the design..." : imageUrl ? "Update redesign and estimate" : "Generate redesign and estimate"}
+            {busy.startsWith("Renovating") ? "Generating 3 variations..." : images.length ? "Update 3 variations and estimate" : "Generate 3 variations and estimate"}
           </button>
+          )}
           {(sizeChanged || budgetChanged) && !busy.startsWith("Renovating") && <p className="warn">The size or budget changed. Update the design so the picture matches the estimate.</p>}
-          {busy.startsWith("Renovating") && <Generating />}
-          {imageUrl && !busy.startsWith("Renovating") && (
-            <>
-              <div className="compare" style={{ "--pos": `${split}%` }}>
-                <img src={imageUrl} alt="Remodeled room" />
-                <img className="before" src={photos[0]?.url} alt="" />
-                <em className="before-label">Before</em>
-                <em className="after">After</em>
-                <input aria-label="Compare before and after" type="range" min="4" max="96" value={split} onChange={(event) => setSplit(event.target.value)} />
+          {(busy.startsWith("Renovating") || images.some(Boolean)) && (
+            <div className="studio-view">
+              <div className="studio-main">
+                {imageUrl ? (
+                  <>
+                    <div className="compare" style={{ "--pos": `${split}%` }}>
+                      <img src={imageUrl} alt={`Remodeled room, variation ${picked + 1}`} />
+                      <img className="before" src={photos[0]?.url} alt="" />
+                      <em className="before-label">Before</em>
+                      <em className="after">After · {picked + 1}</em>
+                      <input aria-label="Compare before and after" type="range" min="4" max="96" value={split} onChange={(event) => setSplit(event.target.value)} />
+                    </div>
+                    <button type="button" className="btn ghost" style={{ marginTop: 10 }} onClick={() => setFullView("after")}>View full image</button>
+                  </>
+                ) : (
+                  <Generating title="Making 3 variations" detail="All three looks are generating at the same time. They appear in the sidebar as they finish." />
+                )}
+                {variationNote && <p className="warn">{variationNote}</p>}
               </div>
-              <button type="button" className="btn ghost" style={{ marginTop: 10 }} onClick={() => setFullView("after")}>View full image</button>
-              {fullView && (
+              <aside className="variation-rail" aria-label="Variations">
+                {[0, 1, 2].map((item) => (
+                  <button
+                    type="button"
+                    key={item}
+                    className={picked === item && images[item] ? "variation on" : "variation"}
+                    disabled={!images[item]}
+                    onClick={() => { setPicked(item); setFullView(""); }}
+                  >
+                    {images[item] ? <img src={images[item]} alt="" /> : <span className="variation-wait" />}
+                    <em>{item + 1}</em>
+                  </button>
+                ))}
+              </aside>
+              {fullView && fullView !== "plan" && imageUrl && (
                 <Lightbox
                   src={fullView === "before" ? photos[0]?.url : imageUrl}
                   alt={fullView === "before" ? "Original room" : "Remodeled room"}
@@ -306,7 +484,7 @@ export default function PhotoFlow({ onPhotoCount }) {
                   )}
                 />
               )}
-            </>
+            </div>
           )}
           {estimate && (
             <Estimate
@@ -348,7 +526,7 @@ export function Lightbox({ src, alt, onClose, extra }) {
   );
 }
 
-export function Generating() {
+export function Generating({ title = "Generating the design", detail = "The new room image is being made. Stay on this page." }) {
   useEffect(() => {
     document.querySelector(".generating")?.scrollIntoView({ behavior: "smooth", block: "center" });
   }, []);
@@ -357,8 +535,8 @@ export function Generating() {
       <span className="sweep" />
       <div className="copy">
         <span className="spinner" />
-        <strong>Generating the design</strong>
-        <p>The new room image is being made. Stay on this page.</p>
+        <strong>{title}</strong>
+        <p>{detail}</p>
       </div>
     </div>
   );

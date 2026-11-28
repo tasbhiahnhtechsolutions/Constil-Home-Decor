@@ -1,3 +1,5 @@
+import { normalizePlanPiece } from "./planPieces";
+
 export const BATH_STYLES = [
   "Modern", "Minimalist", "Traditional", "Contemporary", "Industrial",
   "Rustic", "Scandinavian", "Bohemian (Boho)", "Luxury", "Transitional",
@@ -455,13 +457,12 @@ export function guessedDim(vision, axis) {
 
 export function summaryText(vision) {
   const opening = vision.room_type === "unknown"
-    ? "I couldn't tell whether this is a bathroom or a kitchen."
-    : `This looks like a ${vision.room_type}.`;
-  const fixtures = vision.fixtures?.length ? ` Visible: ${vision.fixtures.join(", ")}.` : "";
+    ? "Walking through this photo, I can't quite tell if I'm in a bathroom or a kitchen."
+    : `Walking through this photo, I'd call it a ${vision.room_type}.`;
+  const fixtures = vision.fixtures?.length ? ` I can see ${vision.fixtures.slice(0, 6).join(", ")}.` : "";
   const condition = vision.condition ? ` ${vision.condition}` : "";
-  const size = ` Approximate size: length ${rangeLabel(vision, "length")}, width ${rangeLabel(vision, "width")}, ceiling ${rangeLabel(vision, "height")} (${vision.confidence} confidence).`;
   const notes = vision.notes ? ` ${vision.notes}` : "";
-  return opening + fixtures + condition + size + notes;
+  return `${opening}${fixtures}${condition}${notes} I'll ask the way I would on a first visit. The plan comes after you pick a size.`;
 }
 
 function fixtureText(vision) {
@@ -479,27 +480,27 @@ function wetQuestion(vision) {
   if (tub && shower) {
     return {
       id: "wet",
-      prompt: "I see a tub and a shower. What should happen to them?",
+      prompt: "I can see both a tub and a shower. If this were my client visit, I'd ask whether you love the bath, or whether that space should become a walk-in. What should I keep?",
       options: ["Keep the tub", "Keep the shower", "Walk-in shower", "Tub and shower"],
     };
   }
   if (tub) {
     return {
       id: "wet",
-      prompt: "I see a tub, not a shower. Keep the tub, or switch to a walk-in shower?",
+      prompt: "I see a tub here, and no separate shower. We can keep the bath you have, or I can open that spot into a walk-in. What feels right for how you use the room?",
       options: ["Keep the tub", "Walk-in shower"],
     };
   }
   if (shower) {
     return {
       id: "wet",
-      prompt: "I see a shower, not a tub. Keep that shower, or change the layout?",
+      prompt: "I see a shower, not a tub. I can keep that shower, give you a proper walk-in, or add a tub beside it. How do you want to use the wet area?",
       options: ["Keep the shower", "Walk-in shower", "Tub and shower"],
     };
   }
   return {
     id: "wet",
-    prompt: "I don't see a tub or a shower in the photo. What should this bathroom have?",
+    prompt: "I don't see a tub or a shower in this photo, so I won't pretend one is there. What wet area should I design in?",
     options: ["Walk-in shower", "Bathtub", "Tub and shower"],
   };
 }
@@ -511,15 +512,15 @@ function kitchenQuestions(vision) {
     {
       id: "cabinets",
       prompt: cabinets
-        ? "I can see cabinets. Keep them, reface them, or replace them?"
-        : "I don't see cabinets in the photo. Add new ones, or keep this plan light?",
+        ? "The cabinets are doing a lot of the talking in this photo. We can keep them, reface the doors, or start over. What would you like me to do?"
+        : "I don't see cabinets in this photo, so I won't plan around ones that aren't there. Should I design new ones, or keep this lighter?",
       options: cabinets ? ["Keep them", "Reface them", "Replace them"] : ["Replace them", "Keep them"],
     },
     {
       id: "countertop",
       prompt: counter
-        ? "I can see a countertop. Keep it, or pick a new material?"
-        : "I don't see a counter to keep. What countertop do you want?",
+        ? "I can see the counter. That's the surface you'll touch every day. Keep it, or shall I specify a new material?"
+        : "I don't see a counter I can keep from this photo. Which surface should I specify?",
       options: counter
         ? ["Keep current", "Quartz", "Granite", "Butcher block", "Marble"]
         : ["Quartz", "Granite", "Butcher block", "Marble"],
@@ -532,8 +533,8 @@ function tileQuestion(vision) {
   return {
     id: "tile",
     prompt: tile
-      ? "I can see tile. Keep most of it, or replace it?"
-      : "I don't see tile to keep. What tile work do you want?",
+      ? "I can see the tile. It's the backdrop of the room. Should I keep most of it, or are we replacing the floor, or the walls as well?"
+      : "I don't see tile worth saving in this photo. Should I plan new floor tile, or take the walls too?",
     options: tile
       ? ["Keep most tile", "New floor tile", "New wall and floor tile"]
       : ["New floor tile", "New wall and floor tile"],
@@ -545,18 +546,18 @@ export function buildQuestions(vision, room) {
   const seenLine = names.length ? `I can see ${names.join(", ")}. ` : "";
   const questions = [];
   if (vision.room_type !== "bathroom" && vision.room_type !== "kitchen") {
-    questions.push({ id: "room", prompt: "Is this room a bathroom or a kitchen?", options: ["Bathroom", "Kitchen"] });
+    questions.push({ id: "room", prompt: "Before I design anything, I need to know which room I'm standing in. Is this a bathroom or a kitchen?", options: ["Bathroom", "Kitchen"] });
   }
-  const condition = vision.condition ? `${vision.condition} ` : "";
+  const condition = vision.condition ? `From the photo, ${vision.condition} ` : "";
   questions.push(
-    { id: "scope", prompt: `${condition}Is this a light refresh, or a full replacement?`, options: ["Light refresh", "Full replacement"] },
+    { id: "scope", prompt: `${condition}If I were walking this with you, I'd ask how far we go. A light refresh of what's working, or a full replacement?`, options: ["Light refresh", "Full replacement"] },
     ...(room === "kitchen" ? kitchenQuestions(vision) : [wetQuestion(vision)]),
-    { id: "style", prompt: room === "kitchen" ? "What kitchen style do you want?" : "What bathroom style do you want?", options: room === "kitchen" ? KITCHEN_STYLES : BATH_STYLES },
+    { id: "style", prompt: room === "kitchen" ? "Now the mood. When you picture the finished kitchen, which of these feels like home?" : "Now the mood. When you picture the finished bathroom, which of these feels like home?", options: room === "kitchen" ? KITCHEN_STYLES : BATH_STYLES },
     ...(room === "kitchen" ? [] : [tileQuestion(vision)]),
-    { id: "budget", prompt: "What budget should the planning estimate use?", options: BUDGET_OPTIONS },
+    { id: "budget", prompt: "Let's talk budget before I draw. Which range should I design inside? This stays a planning range, not a contractor quote.", options: BUDGET_OPTIONS },
     {
       id: "must_keep",
-      prompt: `${seenLine}What must stay the same? Type it, or choose Nothing specific.`,
+      prompt: `${seenLine}Last design question. Is there anything I must not touch? Tell me, or say nothing specific.`,
       options: ["Nothing specific"],
       freeText: true,
     },
@@ -576,6 +577,48 @@ export function remodelPrompt(room, length, width, height, answers, vision, budg
   return `Remodel this ${style} ${room}. Footprint ${length} by ${width} feet, ceiling ${height} feet. Existing fixtures: ${fixtures}. ${vision.condition || ""} ${decisions}${keep} Scope: ${answers.scope || "a remodel"}. Built with ${describeBudget(budget)} Photorealistic, no text, no people.`;
 }
 
+export function layoutPlanPrompt({ roomType, style, palette, fixtures, length, width }) {
+  const room = String(roomType || "room").replace(/\s+/g, " ").trim();
+  const title = room.toUpperCase();
+  const design = String(style || "modern").replace(/\s+/g, " ").trim();
+  const colors = String(palette || design).replace(/\s+/g, " ").trim();
+  const pieces = String(fixtures || "the main furniture and fixtures of this room").replace(/\s+/g, " ").trim();
+  const sized = length && width ? `${length}-by-${width}-foot ` : "";
+  const article = [8, 11, 18].includes(Number(length)) ? "an" : "a";
+  const dimensions = length && width ? `labeled ${length} ft by ${width} ft` : "";
+  return `A clean, professional 2D top-down architectural floor plan of ${article} ${sized}${room} in ${design} style, isolated on a crisp white background. Titled '${title}' with subtitle '2D Floor Plan' in clean black sans-serif typography. Layout includes ${pieces} with accurate top-down architectural symbols, door swing arcs, and window cutouts along the exterior walls. Color palette features ${colors} with subtle textures for flooring and surfaces, and dashed lines indicating overhead cabinetry or ceiling elements. Framed with neat exterior architectural dimension lines ${dimensions} and clean black CAD linework, flat orthographic projection, high precision, modern interior design presentation. No people, no perspective view, no toys, no animals, no decorative objects.`;
+}
+
+export function photoPlanFixtures(room, answers = {}, vision = {}) {
+  const wet = String(answers.wet || "");
+  const seen = (vision.fixtures || [])
+    .map((item) => normalizePlanPiece(item)?.label)
+    .filter((label) => label && !(/shower|tub|bath/i.test(wet) && /shower|bathtub/i.test(label)));
+  const chosen = [];
+  if (room === "kitchen") {
+    if (answers.cabinets) chosen.push(`${answers.cabinets} cabinets`);
+    if (answers.countertop) chosen.push(`${answers.countertop} countertop`);
+  } else if (answers.wet) {
+    chosen.push(answers.wet);
+  }
+  if (answers.tile) chosen.push(answers.tile);
+  if (answers.must_keep && !/nothing specific/i.test(answers.must_keep)) chosen.push(answers.must_keep);
+  const pieces = [...new Set([...seen, ...chosen])];
+  return pieces.join(", ") || "the fixtures that belong in this room";
+}
+
+export function manualPlanFixtures({ category, roomType, feature, layout, notes }) {
+  const parts = [];
+  if (feature) parts.push(feature);
+  if (layout) parts.push(layout);
+  if (notes && !/nothing specific/i.test(notes)) parts.push(notes);
+  const name = String(roomType || "");
+  if (category === "bath" || /bath|powder|wash/i.test(name)) parts.push("vanity, toilet, and the wet fixture this bathroom uses");
+  else if (/kitchen/i.test(name)) parts.push("base cabinets, sink, hob, and the appliances in this kitchen");
+  else parts.push("the main furniture of this room");
+  return parts.filter(Boolean).join(", ");
+}
+
 export function manualPrompt(category, roomType, style, length, width, height, paletteOrLayout, feature, budget, notes, colorPalette) {
   const vibe = describeBudget(budget);
   const extra = notes?.trim() ? ` Custom requested elements: ${notes.trim()}.` : "";
@@ -584,6 +627,47 @@ export function manualPrompt(category, roomType, style, length, width, height, p
   }
   const color = colorPalette ? ` Color palette: ${colorPalette}.` : "";
   return `A professional interior photograph of a ${style} ${roomType}. Layout ${paletteOrLayout}, ${length}x${width} feet, ${height}-foot ceiling. Highlighted by ${feature}.${color} Built with ${vibe}${extra} Photorealistic, no text, no people.`;
+}
+
+export function briefLayout({ category, roomType, feature, palette, layoutShape }) {
+  const hero = String(feature || "the main piece");
+  const colors = palette ? ` in a ${palette} palette` : "";
+  const shape = layoutShape ? ` The room sits ${layoutShape.toLowerCase()}.` : "";
+  const note = `I planned this ${roomType} around ${hero}${colors}.${shape} The open middle stays clear.`;
+  const bath = category === "bath" || /bath/i.test(roomType);
+  if (bath) {
+    const shower = /shower|steam/i.test(hero) && !/tub|bath/i.test(hero);
+    const pieces = shower
+      ? [{ label: "Shower", x: 0.58, y: 0.02, w: 0.38, h: 0.4, tone: "tile" }]
+      : [{ label: "Tub", x: 0.04, y: 0.02, w: 0.6, h: 0.28, tone: "tile" }];
+    pieces.push(
+      { label: "Vanity", x: 0.02, y: 0.72, w: 0.42, h: 0.22, tone: "stone" },
+      { label: "Toilet", x: 0.56, y: 0.7, w: 0.16, h: 0.22, tone: "steel" },
+    );
+    return { note, door: "south", walkway: { x: 0.3, y: 0.48, label: "Clear floor" }, pieces, fromPhoto: false };
+  }
+  if (/kitchen/i.test(roomType)) {
+    const pieces = [
+      { label: "Cabinets", x: 0.02, y: 0.02, w: 0.68, h: 0.16, tone: "stone" },
+      { label: "Sink", x: 0.06, y: 0.04, w: 0.16, h: 0.1, tone: "water" },
+      { label: "Hob", x: 0.36, y: 0.04, w: 0.18, h: 0.1, tone: "steel" },
+      { label: "Fridge", x: 0.74, y: 0.02, w: 0.22, h: 0.24, tone: "steel" },
+    ];
+    if (/island/i.test(hero)) pieces.push({ label: "Island", x: 0.28, y: 0.58, w: 0.4, h: 0.22, tone: "wood" });
+    else if (/dining|table/i.test(hero)) pieces.push({ label: "Dining", x: 0.38, y: 0.58, w: 0.4, h: 0.22, tone: "wood" });
+    else pieces.push({ label: hero.length > 18 ? "Feature" : hero, x: 0.32, y: 0.56, w: 0.36, h: 0.2, tone: "wood" });
+    return { note, door: "south", walkway: { x: 0.48, y: 0.38, label: "Clear walkway" }, pieces, fromPhoto: false };
+  }
+  return {
+    note,
+    door: "south",
+    walkway: { x: 0.62, y: 0.4, label: "Clear path" },
+    pieces: [
+      { label: hero.length > 18 ? "Feature" : hero, x: 0.06, y: 0.06, w: 0.52, h: 0.22, tone: "wood" },
+      { label: "Seating", x: 0.24, y: 0.58, w: 0.4, h: 0.2, tone: "stone" },
+    ],
+    fromPhoto: false,
+  };
 }
 
 export function useSelect(options) {

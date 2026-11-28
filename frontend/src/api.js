@@ -14,10 +14,11 @@ export async function callRemodel(body) {
     throw new Error("Add VITE_INSFORGE_URL and VITE_INSFORGE_ANON_KEY to the project .env, then restart the dev server.");
   }
   const { data, error } = await insforge.functions.invoke("remodel", { body });
-  if (error) {
-    throw new Error(error.message || "The remodel function failed.");
-  }
   const payload = data?.data && !data.action ? data.data : data;
   if (payload?.error) throw new Error(payload.error);
+  if (error) {
+    const detail = typeof error === "string" ? error : error.message || error.error || error.details;
+    throw new Error(detail || "The remodel function failed.");
+  }
   return payload;
 }

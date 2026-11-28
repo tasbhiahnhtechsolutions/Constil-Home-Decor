@@ -131,6 +131,10 @@ async function generate(key: string, prompt: string, images: string[]) {
       } catch (error) {
         lastError = error instanceof Error ? error.message : String(error);
         const status = (error as { status?: number }).status;
+        if (status === 429 || status === 502 || status === 503 || status === 504) {
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          continue;
+        }
         if (status && status !== 400 && status !== 404 && status !== 405) throw error;
       }
     }
