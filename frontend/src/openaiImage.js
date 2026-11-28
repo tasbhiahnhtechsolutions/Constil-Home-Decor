@@ -32,7 +32,10 @@ export async function generateImage({ prompt, prompts, images = [] }) {
   });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok || payload.error) {
-    throw new Error(payload.error || "OpenAI could not generate that image.");
+    const missing = response.status === 404
+      ? "The live site has no image server. The key in .env only runs on the local dev server."
+      : "";
+    throw new Error(payload.error || missing || `OpenAI could not generate that image (${response.status}).`);
   }
   return payload;
 }
